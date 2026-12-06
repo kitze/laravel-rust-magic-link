@@ -487,3 +487,59 @@ async fn works_directly_against_prisma_auth_foundation_schema(
 
     Ok(())
 }
+
+#[laravel::test(app = create)]
+async fn unknown_ip_max_zero_denies_instead_of_bypassing_throttling(
+    _app: Application,
+) -> laravel::Result<()> {
+    let mut cfg = MagicLinkConfig::default();
+    cfg.rate_limit_max = 3;
+    cfg.unknown_ip_max = 0;
+    cfg.unknown_ip_window_secs = 600;
+    let service = MagicLinkService::new(cfg);
+
+    let err = service
+        .issue_link("blocked@acme.dev", None, None)
+        .await
+        .expect_err("unknown_ip_max=0 must deny unknown-IP requests");
+    assert!(matches!(
+        err,
+        MagicLinkError::RateLimited {
+            retry_after_secs: 600
+        }
+    ));
+
+    // Known IPs remain permitted under rate_limit_max=3.
+    assert!(
+        service
+            .issue_link("allowed@acme.dev", None, Some("203.0.113.55"))
+            .await?
+            .is_issued()
+    );
+
+    Ok(())
+}
+
+fn create_with_failing_eligibility_factory() -> Application {
+    base_builder()
+        .with_services(|app| {
+            app.singleton_as::<dyn MagicLinkEligibility, _, _>(async |_app| {
+                Err::<Arc<dyn MagicLinkEligibility>, _>(laravel::Error::msg(
+                    "eligibility backend unavailable",
+                ))
+            });
+        })
+        .create()
+}
+
+#[laravel::test(app = create_with_failing_eligibility_factory)]
+async fn failing_eligibility_factory_fails_closed_instead_of_allow_all(
+    _app: Application,
+) -> laravel::Result<()> {
+    let resolved = laravel::container::resolve::<MagicLinkService>().await;
+    assert!(
+        resolved.is_err(),
+        "MagicLinkService resolution must propagate registered eligibility factory failures"
+    );
+    Ok(())
+}

@@ -51,13 +51,13 @@ impl ServiceProvider for MagicLinkServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.migrations().add(migrations());
+        // Explicit default eligibility policy; applications override via `with_services` or
+        // `#[singleton(as = dyn MagicLinkEligibility)]` without silently failing open on factory errors.
+        app.instance_as::<dyn MagicLinkEligibility>(Arc::new(AllowAllEligibility));
 
         app.singleton(async |app| {
             let config = app.config().section::<MagicLinkConfig>().clone();
-            let eligibility = app
-                .resolve::<dyn MagicLinkEligibility>()
-                .await
-                .unwrap_or_else(|_| Arc::new(AllowAllEligibility));
+            let eligibility = app.resolve::<dyn MagicLinkEligibility>().await?;
             Ok(MagicLinkService::new(config).with_shared_eligibility(eligibility))
         });
     }

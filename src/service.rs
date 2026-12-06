@@ -268,7 +268,6 @@ impl MagicLinkService {
         }
 
         let token_hash = hash_token(trimmed);
-        let now = laravel::now().timestamp();
 
         let row = db::query!(
             r#"DELETE FROM "verifications"
@@ -283,6 +282,8 @@ impl MagicLinkService {
             return Err(MagicLinkError::InvalidToken);
         };
 
+        // Sample clock after the DB operation completes so lock/pool waits cannot extend token lifetime.
+        let now = laravel::now().timestamp();
         if row.expires_at <= now {
             return Err(MagicLinkError::ExpiredToken);
         }
@@ -333,7 +334,9 @@ impl MagicLinkService {
             )
         };
         if max == 0 {
-            return Ok(());
+            return Err(MagicLinkError::RateLimited {
+                retry_after_secs: window_secs,
+            });
         }
         let key = format!("{bucket_ip}|{path}");
         match self.check_rate_limit(&key, max, window_secs).await? {
