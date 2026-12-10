@@ -183,8 +183,9 @@ impl MagicLinkService {
     ///
     /// Order of operations:
     /// 1. Validates and normalizes `email` and optional `callback_url` (open-redirect guarded).
-    /// 2. Enforces IP rate limiting in the `"rate_limit"` table (even for ineligible emails so
-    ///    attackers cannot probe eligibility without throttling).
+    /// 2. Enforces per-IP AND per-normalized-email rate limiting in the `"rate_limit"` table
+    ///    (even for ineligible emails so attackers cannot probe eligibility or inbox-bomb via
+    ///    rotating IPs).
     /// 3. Checks [`MagicLinkEligibility`]; returns [`IssueMagicLinkOutcome::Ineligible`] without
     ///    writing to `"verifications"` when declined.
     /// 4. Generates a 32-byte random base64url token, stores ONLY its SHA-256 hex digest in
@@ -203,6 +204,8 @@ impl MagicLinkService {
         };
 
         self.enforce_ip_rate_limit(ip, ISSUE_RATE_LIMIT_PATH)
+            .await?;
+        self.enforce_email_rate_limit(&normalized_email, ISSUE_RATE_LIMIT_PATH)
             .await?;
 
         let eligible = self
@@ -292,9 +295,26 @@ impl MagicLinkService {
             serde_json::from_str(&row.value).map_err(|_| MagicLinkError::InvalidToken)?;
         let email = normalize_email(&stored.email).map_err(|_| MagicLinkError::InvalidToken)?;
 
+        // Re-validate stored callback_url against the current app origin so tokens minted before
+        // an origin change (or tampered in storage) can never redirect off-origin.
+        let allowed_origin = self.config.normalized_app_origin();
+        let callback_url = match stored.callback_url {
+            Some(cb) => match validate_callback_url(&cb, allowed_origin.as_deref()) {
+                Ok(valid) => Some(valid),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Dropping stored magic-link callback_url that failed re-validation"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+
         Ok(VerifiedMagicLink {
             email,
-            callback_url: stored.callback_url,
+            callback_url,
             issued_at: row.created_at,
             expires_at: row.expires_at,
         })
@@ -339,6 +359,29 @@ impl MagicLinkService {
             });
         }
         let key = format!("{bucket_ip}|{path}");
+        match self.check_rate_limit(&key, max, window_secs).await? {
+            RateLimitDecision::Allowed { .. } => Ok(()),
+            RateLimitDecision::Limited { retry_after_secs } => {
+                Err(MagicLinkError::RateLimited { retry_after_secs })
+            }
+        }
+    }
+
+    /// Enforces a per-normalized-email rate limit for `path` (keyed on the SHA-256 hash of the
+    /// normalized email) so rotating client IPs cannot inbox-bomb a single recipient.
+    pub async fn enforce_email_rate_limit(
+        &self,
+        email: &str,
+        path: &str,
+    ) -> Result<(), MagicLinkError> {
+        if self.config.rate_limit_max == 0 {
+            return Ok(());
+        }
+        let normalized = normalize_email(email)?;
+        let window_secs = self.config.effective_rate_limit_window_secs();
+        let max = self.config.rate_limit_max;
+        let email_hash = hash_token(&normalized);
+        let key = format!("email:{email_hash}|{path}");
         match self.check_rate_limit(&key, max, window_secs).await? {
             RateLimitDecision::Allowed { .. } => Ok(()),
             RateLimitDecision::Limited { retry_after_secs } => {

@@ -345,10 +345,19 @@ async fn rate_limiting_enforces_ip_ipv6_subnet_unknown_bucket_and_window_reset(
         other => panic!("expected RateLimited, got {other:?}"),
     }
 
-    // Distinct IPv4 is unaffected.
+    // Same email from a distinct IPv4 is still rate-limited by the per-email bucket!
+    let email_throttled = service
+        .issue_link("ADA@Acme.dev", None, Some("203.0.113.8"))
+        .await;
+    assert!(matches!(
+        email_throttled,
+        Err(MagicLinkError::RateLimited { .. })
+    ));
+
+    // Distinct IPv4 + distinct email is unaffected.
     assert!(
         service
-            .issue_link("ada@acme.dev", None, Some("203.0.113.8"))
+            .issue_link("grace@acme.dev", None, Some("203.0.113.8"))
             .await?
             .is_issued()
     );
@@ -356,15 +365,16 @@ async fn rate_limiting_enforces_ip_ipv6_subnet_unknown_bucket_and_window_reset(
     // IPv6 addresses in the same /64 share one bucket (cannot bypass by rotating host bits).
     for host in 1..=3 {
         let ip = format!("2001:db8:1:2::{host}");
+        let email = format!("ipv6-{host}@acme.dev");
         assert!(
             service
-                .issue_link("ipv6@acme.dev", None, Some(&ip))
+                .issue_link(&email, None, Some(&ip))
                 .await?
                 .is_issued()
         );
     }
     let ipv6_throttled = service
-        .issue_link("ipv6@acme.dev", None, Some("2001:db8:1:2::99"))
+        .issue_link("ipv6-4@acme.dev", None, Some("2001:db8:1:2::99"))
         .await;
     assert!(matches!(
         ipv6_throttled,
@@ -417,7 +427,7 @@ async fn rate_limiting_enforces_ip_ipv6_subnet_unknown_bucket_and_window_reset(
 
     assert!(
         service
-            .issue_link("ada@acme.dev", None, Some("203.0.113.7"))
+            .issue_link("reset@acme.dev", None, Some("203.0.113.7"))
             .await?
             .is_issued()
     );
@@ -541,5 +551,107 @@ async fn failing_eligibility_factory_fails_closed_instead_of_allow_all(
         resolved.is_err(),
         "MagicLinkService resolution must propagate registered eligibility factory failures"
     );
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn per_email_rate_limit_stops_inbox_bombing_across_rotating_ips(
+    app: Application,
+) -> laravel::Result<()> {
+    let service = app.resolve::<MagicLinkService>().await;
+
+    // 3 requests targeting the same normalized email (with casing/whitespace variations)
+    // across 3 distinct IPs exhaust the per-email bucket.
+    let inputs = [
+        ("victim@acme.dev", "198.51.100.10"),
+        ("VICTIM@Acme.dev", "198.51.100.11"),
+        ("  victim@ACME.dev ", "198.51.100.12"),
+    ];
+    for (email, ip) in inputs {
+        assert!(service.issue_link(email, None, Some(ip)).await?.is_issued());
+    }
+
+    // 4th attempt from a fresh IP MUST be rate-limited.
+    let bombed = service
+        .issue_link("victim@acme.dev", None, Some("198.51.100.13"))
+        .await;
+    assert!(matches!(
+        bombed,
+        Err(MagicLinkError::RateLimited { retry_after_secs }) if (1..=60).contains(&retry_after_secs)
+    ));
+
+    // A different recipient from a fresh IP is unaffected.
+    assert!(
+        service
+            .issue_link("bystander@acme.dev", None, Some("198.51.100.14"))
+            .await?
+            .is_issued()
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn verify_and_consume_revalidates_stored_callback_url_against_current_app_origin(
+    _app: Application,
+) -> laravel::Result<()> {
+    let mut old_cfg = MagicLinkConfig::default();
+    old_cfg.app_url = "https://old.example.com".into();
+    let old_service = MagicLinkService::new(old_cfg);
+
+    let issued_abs = old_service
+        .issue_link(
+            "origin@acme.dev",
+            Some("https://old.example.com/dashboard"),
+            Some("203.0.113.70"),
+        )
+        .await?
+        .issued()
+        .expect("issued");
+    let issued_rel = old_service
+        .issue_link(
+            "rel@acme.dev",
+            Some("/sponsors/manage"),
+            Some("203.0.113.71"),
+        )
+        .await?
+        .issued()
+        .expect("issued");
+
+    // App origin changed before the user clicked the magic link.
+    let mut new_cfg = MagicLinkConfig::default();
+    new_cfg.app_url = "https://new.example.com".into();
+    let new_service = MagicLinkService::new(new_cfg);
+
+    // Absolute callback pointing to the old origin MUST be dropped so it cannot redirect off-origin.
+    let verified_abs = new_service.verify_and_consume(&issued_abs.token).await?;
+    assert_eq!(verified_abs.email, "origin@acme.dev");
+    assert_eq!(verified_abs.callback_url, None);
+
+    // Site-relative callback path remains valid across origin changes.
+    let verified_rel = new_service.verify_and_consume(&issued_rel.token).await?;
+    assert_eq!(verified_rel.email, "rel@acme.dev");
+    assert_eq!(
+        verified_rel.callback_url.as_deref(),
+        Some("/sponsors/manage")
+    );
+
+    // Tampered DB row with an off-origin URL is also stripped on verify_and_consume.
+    let issued_tampered = new_service
+        .issue_link("tamper@acme.dev", Some("/ok"), Some("203.0.113.72"))
+        .await?
+        .issued()
+        .expect("issued");
+    let evil_val = r#"{"email":"tamper@acme.dev","callbackUrl":"https://evil.example/steal"}"#;
+    db::query!(
+        r#"UPDATE "verifications" SET "value" = {evil_val} WHERE "id" = {issued_tampered.id}"#
+    )
+    .update()
+    .await?;
+    let verified_tampered = new_service
+        .verify_and_consume(&issued_tampered.token)
+        .await?;
+    assert_eq!(verified_tampered.callback_url, None);
+
     Ok(())
 }
