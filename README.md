@@ -201,7 +201,7 @@ Hashed single\-use magic\-link authentication with eligibility guards and rate l
 
 # laravel-rust-magic-link
 
-Passwordless magic-link token issuance, pluggable eligibility checks, database-backed rate limiting, and atomic one-time verification for **Laravel for Rust** (`laravel-rust >= 0.2.0`).
+Passwordless magic-link token issuance, pluggable eligibility checks, database-backed rate limiting, and atomic one-time verification for **Laravel for Rust** (`laravel-rust >= 0.3.0`).
 
 Designed for drop-in compatibility with Better Auth / Prisma PostgreSQL schemas (`verifications` and `rate_limit` tables) as well as greenfield Laravel for Rust applications.
 
