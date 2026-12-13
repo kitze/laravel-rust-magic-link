@@ -9,8 +9,8 @@ use crate::config::MagicLinkConfig;
 use crate::eligibility::{AllowAllEligibility, MagicLinkEligibility};
 use crate::error::MagicLinkError;
 use crate::token::{
-    generate_record_id, generate_token, hash_token, is_valid_raw_token, normalize_email,
-    rate_limit_bucket_ip, validate_callback_url,
+    hash_token, is_valid_raw_token, normalize_email, rate_limit_bucket_ip, try_generate_record_id,
+    try_generate_token, validate_callback_url,
 };
 
 const ISSUE_RATE_LIMIT_PATH: &str = "/sign-in/magic-link";
@@ -218,14 +218,12 @@ impl MagicLinkService {
             return Ok(IssueMagicLinkOutcome::Ineligible);
         }
 
-        let raw_token = generate_token();
+        let raw_token = try_generate_token()?;
         let token_hash = hash_token(&raw_token);
-        let id = generate_record_id();
+        let id = try_generate_record_id()?;
 
         let now = laravel::now().timestamp();
-        let ttl_secs = i64::try_from(self.config.effective_ttl_secs()).unwrap_or(900);
-        let expires_at = Timestamp::from_second(now.as_second().saturating_add(ttl_secs))
-            .map_err(|err| MagicLinkError::Database(err.to_string()))?;
+        let expires_at = compute_expires_at(now, self.config.effective_ttl_secs())?;
 
         let payload = StoredMagicLinkValue {
             email: normalized_email.clone(),
@@ -401,9 +399,9 @@ impl MagicLinkService {
         window_secs: u64,
     ) -> Result<RateLimitDecision, MagicLinkError> {
         let now_ms = laravel::now().timestamp().as_millisecond();
-        let window_ms = i64::try_from(window_secs.max(1).saturating_mul(1000)).unwrap_or(60_000);
+        let window_ms = window_secs_to_ms(window_secs)?;
         let max_i32 = i32::try_from(max).unwrap_or(i32::MAX);
-        let id = generate_record_id();
+        let id = try_generate_record_id()?;
 
         let state = db::query!(
             r#"INSERT INTO "rate_limit" ("id", "key", "count", "lastRequest")
@@ -426,14 +424,9 @@ impl MagicLinkService {
         .ok_or_else(|| MagicLinkError::Database("rate_limit upsert did not return a row".into()))?;
 
         if state.count > max_i32 {
-            let remaining_ms = state
-                .last_request
-                .saturating_add(window_ms)
-                .saturating_sub(now_ms)
-                .max(1);
-            let retry_after_secs = u64::try_from((remaining_ms + 999) / 1000)
-                .unwrap_or(1)
-                .max(1);
+            let response_now_ms = laravel::now().timestamp().as_millisecond();
+            let retry_after_secs =
+                compute_retry_after_secs(state.last_request, window_ms, response_now_ms);
             return Ok(RateLimitDecision::Limited { retry_after_secs });
         }
 
@@ -462,5 +455,103 @@ impl MagicLinkService {
             .delete()
             .await
             .map_err(|err| MagicLinkError::Database(err.to_string()))
+    }
+}
+
+pub(crate) fn compute_expires_at(
+    now: Timestamp,
+    ttl_secs: u64,
+) -> Result<Timestamp, MagicLinkError> {
+    let ttl = std::time::Duration::from_secs(ttl_secs.max(1));
+    now.checked_add(ttl)
+        .map_err(|err| MagicLinkError::InvalidConfiguration(format!("Invalid token TTL: {err}")))
+}
+
+pub(crate) fn window_secs_to_ms(window_secs: u64) -> Result<i64, MagicLinkError> {
+    window_secs
+        .max(1)
+        .checked_mul(1000)
+        .and_then(|ms| i64::try_from(ms).ok())
+        .ok_or_else(|| {
+            MagicLinkError::InvalidConfiguration(
+                "Rate-limit window duration is out of range.".into(),
+            )
+        })
+}
+
+pub(crate) fn compute_retry_after_secs(
+    last_request_ms: i64,
+    window_ms: i64,
+    response_now_ms: i64,
+) -> u64 {
+    let remaining_ms = last_request_ms
+        .saturating_add(window_ms)
+        .saturating_sub(response_now_ms)
+        .max(1);
+    u64::try_from(remaining_ms.saturating_add(999) / 1000)
+        .unwrap_or(1)
+        .max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_expires_at_preserves_fractional_seconds_and_rejects_overflow() {
+        let now = Timestamp::from_millisecond(1_700_000_000_999).unwrap();
+        let expires = compute_expires_at(now, 1).unwrap();
+        assert_eq!(expires.as_millisecond(), 1_700_000_001_999);
+
+        let err = compute_expires_at(now, u64::MAX).unwrap_err();
+        assert!(matches!(err, MagicLinkError::InvalidConfiguration(_)));
+    }
+
+    #[test]
+    fn window_secs_to_ms_validates_bounds() {
+        assert_eq!(window_secs_to_ms(0).unwrap(), 1_000);
+        assert_eq!(window_secs_to_ms(60).unwrap(), 60_000);
+        let max_valid = u64::try_from(i64::MAX / 1000).unwrap();
+        assert_eq!(
+            window_secs_to_ms(max_valid).unwrap(),
+            (i64::MAX / 1000) * 1000
+        );
+        assert!(matches!(
+            window_secs_to_ms(max_valid + 1),
+            Err(MagicLinkError::InvalidConfiguration(_))
+        ));
+        assert!(matches!(
+            window_secs_to_ms(u64::MAX),
+            Err(MagicLinkError::InvalidConfiguration(_))
+        ));
+    }
+
+    #[test]
+    fn compute_retry_after_secs_accounts_for_post_db_response_time() {
+        let last_request = 100_000;
+        let window_ms = 60_000;
+        // 5s spent waiting for DB means 55s remain, not 60s.
+        assert_eq!(
+            compute_retry_after_secs(last_request, window_ms, 105_000),
+            55
+        );
+        // Fractional remaining ms rounds up.
+        assert_eq!(
+            compute_retry_after_secs(last_request, window_ms, 105_001),
+            55
+        );
+        assert_eq!(
+            compute_retry_after_secs(last_request, window_ms, 105_999),
+            55
+        );
+        assert_eq!(
+            compute_retry_after_secs(last_request, window_ms, 106_000),
+            54
+        );
+        // DB wait extending beyond window clamps to 1s.
+        assert_eq!(
+            compute_retry_after_secs(last_request, window_ms, 165_000),
+            1
+        );
     }
 }

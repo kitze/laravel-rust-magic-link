@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -24,9 +24,20 @@ const MAX_CALLBACK_URL_BYTES: usize = 2048;
 /// Panics only if the operating system's CSPRNG (`getrandom`) fails.
 #[must_use]
 pub fn generate_token() -> String {
-    let mut bytes = [0u8; RAW_TOKEN_BYTES];
-    getrandom::fill(&mut bytes).expect("OS CSPRNG failed while generating magic-link token");
-    URL_SAFE_NO_PAD.encode(bytes)
+    try_generate_token().expect("OS CSPRNG failed while generating magic-link token")
+}
+
+pub(crate) fn random_bytes_with<const N: usize, E>(
+    fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+) -> Result<[u8; N], MagicLinkError> {
+    let mut bytes = [0u8; N];
+    fill(&mut bytes).map_err(|_| MagicLinkError::RandomnessUnavailable)?;
+    Ok(bytes)
+}
+
+pub(crate) fn try_generate_token() -> Result<String, MagicLinkError> {
+    let bytes = random_bytes_with::<RAW_TOKEN_BYTES, _>(getrandom::fill)?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 /// Computes the lowercase SHA-256 hex digest (64 chars) of a raw magic-link token.
@@ -36,11 +47,9 @@ pub fn hash_token(raw_token: &str) -> String {
 }
 
 /// Generates a unique 32-character hex primary-key ID for `verifications` / `rate_limit` rows.
-#[must_use]
-pub(crate) fn generate_record_id() -> String {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("OS CSPRNG failed while generating record ID");
-    hex::encode(bytes)
+pub(crate) fn try_generate_record_id() -> Result<String, MagicLinkError> {
+    let bytes = random_bytes_with::<16, _>(getrandom::fill)?;
+    Ok(hex::encode(bytes))
 }
 
 /// Returns `true` when `raw_token` has a plausible length and safe ASCII characters.
@@ -75,14 +84,28 @@ pub fn normalize_email(raw: &str) -> Result<String, MagicLinkError> {
             "Email must contain an '@' symbol.".into(),
         ));
     };
-    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || domain.is_empty()
+        || domain.contains('@')
+    {
         return Err(MagicLinkError::InvalidEmail(
             "Email must have a valid local part and domain.".into(),
         ));
     }
-    if !domain.contains('.') || domain.starts_with('.') || domain.ends_with('.') {
+    if !domain.contains('.')
+        || domain.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+        })
+    {
         return Err(MagicLinkError::InvalidEmail(
-            "Email domain must contain a valid dot-separated hostname.".into(),
+            "Email domain must contain valid dot-separated hostname labels.".into(),
         ));
     }
     Ok(trimmed.to_ascii_lowercase())
@@ -179,14 +202,55 @@ pub(crate) fn rate_limit_bucket_ip(ip: Option<&str>) -> (String, bool) {
     let Some(raw) = ip else {
         return (UNKNOWN_IP_BUCKET.to_owned(), true);
     };
-    let Some(normalized) = normalize_ip(raw) else {
-        return (UNKNOWN_IP_BUCKET.to_owned(), true);
-    };
-    if normalized == Ipv4Addr::UNSPECIFIED.to_string()
-        || normalized == format!("{:04x}:{:04x}:{:04x}:{:04x}::/64", 0, 0, 0, 0)
-        || raw.trim().parse::<Ipv6Addr>().ok() == Some(Ipv6Addr::UNSPECIFIED)
-    {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
         return (UNKNOWN_IP_BUCKET.to_owned(), true);
     }
+    let Ok(addr) = trimmed.parse::<IpAddr>() else {
+        return (UNKNOWN_IP_BUCKET.to_owned(), true);
+    };
+    let unspecified = match addr {
+        IpAddr::V4(v4) => v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
+        }
+    };
+    if unspecified {
+        return (UNKNOWN_IP_BUCKET.to_owned(), true);
+    }
+    let Some(normalized) = normalize_ip(trimmed) else {
+        return (UNKNOWN_IP_BUCKET.to_owned(), true);
+    };
     (normalized, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_loopback_is_known_while_unspecified_addresses_are_unknown() {
+        assert_eq!(
+            rate_limit_bucket_ip(Some("::1")),
+            ("0000:0000:0000:0000::/64".to_owned(), false)
+        );
+        assert_eq!(
+            rate_limit_bucket_ip(Some("::")),
+            (UNKNOWN_IP_BUCKET.to_owned(), true)
+        );
+        assert_eq!(
+            rate_limit_bucket_ip(Some("0.0.0.0")),
+            (UNKNOWN_IP_BUCKET.to_owned(), true)
+        );
+        assert_eq!(
+            rate_limit_bucket_ip(Some("::ffff:0.0.0.0")),
+            (UNKNOWN_IP_BUCKET.to_owned(), true)
+        );
+    }
+
+    #[test]
+    fn random_bytes_with_propagates_rng_error() {
+        let err = random_bytes_with::<32, _>(|_| Err("rng offline")).unwrap_err();
+        assert!(matches!(err, MagicLinkError::RandomnessUnavailable));
+    }
 }

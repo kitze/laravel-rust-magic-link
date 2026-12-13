@@ -102,9 +102,20 @@ fn token_generation_hashing_ip_and_callback_validation_work() {
 
     // Email normalization.
     assert_eq!(normalize_email("  Ada@Acme.DEV ").unwrap(), "ada@acme.dev");
+    assert_eq!(
+        normalize_email("Ada+tag@sub.acme.dev").unwrap(),
+        "ada+tag@sub.acme.dev"
+    );
     assert!(normalize_email("not-an-email").is_err());
     assert!(normalize_email("bad@nodot").is_err());
     assert!(normalize_email("a b@acme.dev").is_err());
+    assert!(normalize_email("ada@acme..dev").is_err());
+    assert!(normalize_email("ada@-acme.dev").is_err());
+    assert!(normalize_email("ada@acme-.dev").is_err());
+    assert!(normalize_email(&format!("ada@{}.dev", "a".repeat(64))).is_err());
+    assert!(normalize_email(".ada@acme.dev").is_err());
+    assert!(normalize_email("ada.@acme.dev").is_err());
+    assert!(normalize_email("ada..bob@acme.dev").is_err());
 
     // Open-redirect protection on callback_url.
     assert_eq!(
@@ -652,6 +663,79 @@ async fn verify_and_consume_revalidates_stored_callback_url_against_current_app_
         .verify_and_consume(&issued_tampered.token)
         .await?;
     assert_eq!(verified_tampered.callback_url, None);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn ipv6_loopback_uses_known_ip_policy_not_unknown_bucket(
+    _app: Application,
+) -> laravel::Result<()> {
+    let mut cfg = MagicLinkConfig::default();
+    cfg.rate_limit_max = 2;
+    cfg.rate_limit_window_secs = 60;
+    cfg.unknown_ip_max = 0;
+    cfg.unknown_ip_window_secs = 600;
+    let service = MagicLinkService::new(cfg);
+
+    // ::1 must be treated as a known IP (not blocked by unknown_ip_max = 0).
+    assert!(
+        service
+            .issue_link("loop1@acme.dev", None, Some("::1"))
+            .await?
+            .is_issued()
+    );
+    assert!(
+        service
+            .issue_link("loop2@acme.dev", None, Some("::1"))
+            .await?
+            .is_issued()
+    );
+    let limited = service
+        .issue_link("loop3@acme.dev", None, Some("::1"))
+        .await
+        .expect_err("3rd request from ::1 should hit known-IP window");
+    assert!(matches!(
+        limited,
+        MagicLinkError::RateLimited { retry_after_secs } if retry_after_secs <= 60
+    ));
+
+    // Unspecified :: still hits unknown-IP policy (unknown_ip_max = 0 -> retry_after 600).
+    let unspec = service
+        .issue_link("unspec@acme.dev", None, Some("::"))
+        .await
+        .expect_err(":: must hit unknown-IP policy");
+    assert!(matches!(
+        unspec,
+        MagicLinkError::RateLimited {
+            retry_after_secs: 600
+        }
+    ));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn unrepresentable_ttl_or_window_returns_invalid_configuration(
+    _app: Application,
+) -> laravel::Result<()> {
+    let mut bad_ttl = MagicLinkConfig::default();
+    bad_ttl.ttl_secs = u64::MAX;
+    let service = MagicLinkService::new(bad_ttl);
+    let err = service
+        .issue_link("ttl@acme.dev", None, Some("203.0.113.80"))
+        .await
+        .expect_err("overflowing TTL must fail");
+    assert!(matches!(err, MagicLinkError::InvalidConfiguration(_)));
+
+    let mut bad_window = MagicLinkConfig::default();
+    bad_window.rate_limit_window_secs = u64::MAX;
+    let service = MagicLinkService::new(bad_window);
+    let err = service
+        .issue_link("win@acme.dev", None, Some("203.0.113.81"))
+        .await
+        .expect_err("overflowing rate-limit window must fail");
+    assert!(matches!(err, MagicLinkError::InvalidConfiguration(_)));
 
     Ok(())
 }

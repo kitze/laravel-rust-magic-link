@@ -31,4 +31,12 @@ pub enum MagicLinkError {
     #[error("Magic link database error: {0}")]
     #[status(500)]
     Database(String),
+
+    #[error("Invalid magic-link configuration: {0}")]
+    #[status(500)]
+    InvalidConfiguration(String),
+
+    #[error("Operating-system randomness source is unavailable.")]
+    #[status(500)]
+    RandomnessUnavailable,
 }
